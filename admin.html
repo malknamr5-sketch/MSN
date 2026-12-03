@@ -81,9 +81,10 @@ main{padding:16px;max-width:1100px;margin:auto}
   <main id="main"></main>
 </div>
 <div id="modal" class="modal hide"></div>
+
 <script>
 /* ========== الإعدادات ========== */
-const SUPABASE_URL='https://eymttxifulduddmdaryi.supabase.co', SUPABASE_ANON_KEY='sb_publishable_IzGVjT1tflAILnnAvbUTHw_mP8yiCHV';
+const SUPABASE_URL='YOUR_SUPABASE_URL', SUPABASE_ANON_KEY='sb_publishable_IzGVjT1tflAILnnAvbUTHw_mP8yiCHV';
 const CONFIGURED=!SUPABASE_URL.includes('YOUR_');
 const sb=CONFIGURED&&window.supabase?supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY):null;
 const CATS={hoodie:'هوديز',tshirt:'تيشيرتات',pants:'بناطيل',kit:'أطقم'};
@@ -104,6 +105,7 @@ function explain(e,ctx=''){
   else if(m.includes('failed to fetch')||m.includes('networkerror'))why='تعذر الوصول لـ Supabase: تحقق من SUPABASE_URL والإنترنت.';
   else if(m.includes('invalid api key')||m.includes('apikey'))why='مفتاح SUPABASE_ANON_KEY غير صحيح.';
   else if(c==='42501'||m.includes('row-level security')||m.includes('permission denied'))why='لا توجد صلاحية: تأكد أن بريدك مضاف في جدول admins وأنك شغّلت database.sql كاملاً.';
+  else if(c==='PGRST205')why='الجداول غير ظاهرة للـ API: شغّل ملف fix.sql في SQL Editor (فيه الصلاحيات وتحديث الكاش). لو الجداول ناقصة شغّل database.sql كاملاً ثم fix.sql.';
   else if(c==='42P01'||m.includes('does not exist')&&m.includes('relation'))why='جدول غير موجود: شغّل ملف database.sql في SQL Editor.';
   else if(c==='23505')why='قيمة مكررة (مثلاً الـ slug مستخدم من قبل). غيّر الاسم/الرابط المختصر.';
   else if(c==='23503')why='مرتبط ببيانات أخرى (مثال: قسم عليه منتجات أو منتج عليه تقييمات).';
@@ -319,6 +321,7 @@ async function vOrders(){
     const id=s.dataset.o,st=s.value,old=d.find(x=>x.id===id);
     try{
       await run(sb.from('orders').update({status:st}).eq('id',id),'فشل تحديث الحالة');
+      // إلغاء الطلب يرجّع المخزون
       if(st==='cancelled'&&old.status!=='cancelled'&&confirm('إرجاع الكميات للمخزون؟'))await restock(old.items,1);
       if(old.status==='cancelled'&&st!=='cancelled'&&confirm('الطلب كان ملغياً — خصم الكميات من المخزون مرة أخرى؟'))await restock(old.items,-1);
       ok('تم تحديث الحالة');vOrders();
