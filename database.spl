@@ -1,0 +1,286 @@
+-- =====================================================
+-- MSN Store  |  Supabase schema  (شغّله كاملاً في SQL Editor)
+-- =====================================================
+create extension if not exists pgcrypto;
+
+-- ---------- الأدمن ----------
+create table if not exists admins (email text primary key);
+
+create or replace function is_admin() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from admins
+                 where lower(email) = lower(coalesce(auth.jwt() ->> 'email','')));
+$$;
+
+-- ---------- الأقسام (كل نادي = قسم) ----------
+create table if not exists sections (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  slug text unique not null,
+  kind text not null default 'club' check (kind in ('club','msn','legends','era')),
+  bg text not null default '#0a0a0a',
+  surface text not null default '#161616',
+  accent text not null default '#d4af37',
+  text_color text not null default '#ffffff',
+  cover_image text,
+  images text[] not null default '{}',
+  sort_order int not null default 0,
+  active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+alter table sections add column if not exists images text[] not null default '{}';
+
+-- ---------- المنتجات ----------
+create table if not exists products (
+  id uuid primary key default gen_random_uuid(),
+  section_id uuid references sections(id) on delete cascade,
+  title text not null,
+  description text,
+  category text not null default 'tshirt' check (category in ('hoodie','tshirt','pants','kit')),
+  legend text,                         -- اسم الأسطورة
+  era text,                            -- الحقبة
+  base_price numeric not null default 0,
+  size_prices jsonb not null default '{}'::jsonb,   -- {"S":400,"XL":450}
+  stock jsonb not null default '{"S":0,"M":0,"L":0,"XL":0,"XXL":0}'::jsonb,
+  images text[] not null default '{}',
+  is_viral boolean not null default false,
+  active boolean not null default true,
+  sort_order int not null default 0,
+  created_at timestamptz not null default now()
+);
+create index if not exists products_section_idx on products(section_id);
+create index if not exists products_viral_idx on products(is_viral) where is_viral;
+
+-- ---------- الطلبات ----------
+create table if not exists orders (
+  id uuid primary key default gen_random_uuid(),
+  order_no bigint generated always as identity,
+  user_id uuid references auth.users(id) on delete set null,
+  customer_name text not null,
+  phone text not null,
+  address text not null,
+  city text,
+  notes text,
+  payment_method text not null check (payment_method in ('cod','vodafone_cash')),
+  items jsonb not null,
+  subtotal numeric not null,
+  shipping numeric not null default 0,
+  total numeric not null,
+  status text not null default 'new' check (status in ('new','confirmed','shipped','delivered','cancelled')),
+  created_at timestamptz not null default now()
+);
+
+-- ---------- التقييمات ----------
+create table if not exists reviews (
+  id uuid primary key default gen_random_uuid(),
+  product_id uuid not null references products(id) on delete cascade,
+  name text not null,
+  rating int not null check (rating between 1 and 5),
+  comment text,
+  approved boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+-- ---------- الإعلانات (شريط متحرك) ----------
+create table if not exists announcements (
+  id uuid primary key default gen_random_uuid(),
+  text text not null,
+  active boolean not null default true,
+  sort_order int not null default 0,
+  created_at timestamptz not null default now()
+);
+
+-- ---------- إعدادات المتجر ----------
+create table if not exists settings (key text primary key, value text);
+
+-- =====================================================
+-- RLS
+-- =====================================================
+alter table admins        enable row level security;
+alter table sections      enable row level security;
+alter table products      enable row level security;
+alter table orders        enable row level security;
+alter table reviews       enable row level security;
+alter table announcements enable row level security;
+alter table settings      enable row level security;
+
+drop policy if exists admins_self on admins;
+create policy admins_self on admins for select to authenticated
+  using (lower(email) = lower(coalesce(auth.jwt() ->> 'email','')));
+
+-- قراءة عامة
+drop policy if exists sections_read on sections;
+create policy sections_read on sections for select using (active or is_admin());
+drop policy if exists products_read on products;
+create policy products_read on products for select using (active or is_admin());
+drop policy if exists ann_read on announcements;
+create policy ann_read on announcements for select using (active or is_admin());
+drop policy if exists settings_read on settings;
+create policy settings_read on settings for select using (true);
+drop policy if exists reviews_read on reviews;
+create policy reviews_read on reviews for select using (approved or is_admin());
+
+-- كتابة الأدمن
+do $$ declare t text; begin
+  foreach t in array array['sections','products','announcements','settings','reviews','orders'] loop
+    execute format('drop policy if exists %I on %I', t||'_admin_all', t);
+    execute format('create policy %I on %I for all to authenticated using (is_admin()) with check (is_admin())', t||'_admin_all', t);
+  end loop;
+end $$;
+
+-- أي زائر يقدر يضيف تقييم (يظهر بعد موافقة الأدمن)
+drop policy if exists reviews_insert on reviews;
+create policy reviews_insert on reviews for insert
+  with check (approved = false and rating between 1 and 5);
+
+-- العميل المسجّل يشوف طلباته
+drop policy if exists orders_own on orders;
+create policy orders_own on orders for select to authenticated using (user_id = auth.uid());
+
+-- =====================================================
+-- إنشاء الطلب بشكل آمن (يتحقق من المخزون ويحسب السعر من السيرفر)
+-- =====================================================
+create or replace function place_order(
+  p_name text, p_phone text, p_address text, p_city text,
+  p_notes text, p_payment text, p_items jsonb
+) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  it jsonb; prod products%rowtype;
+  v_size text; v_qty int; v_price numeric; v_stock int;
+  v_sub numeric := 0; v_ship numeric := 0; v_lines jsonb := '[]'::jsonb;
+  v_id uuid; v_no bigint;
+begin
+  if coalesce(trim(p_name),'') = '' or coalesce(trim(p_phone),'') = '' or coalesce(trim(p_address),'') = '' then
+    raise exception 'بيانات العميل غير مكتملة';
+  end if;
+  if p_payment not in ('cod','vodafone_cash') then
+    raise exception 'طريقة الدفع غير مدعومة';
+  end if;
+  if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
+    raise exception 'السلة فارغة';
+  end if;
+
+  for it in select * from jsonb_array_elements(p_items) loop
+    v_size := it ->> 'size';
+    v_qty  := coalesce((it ->> 'qty')::int, 0);
+    if v_qty < 1 or v_qty > 20 then raise exception 'كمية غير صحيحة'; end if;
+
+    select * into prod from products where id = (it ->> 'product_id')::uuid and active for update;
+    if not found then raise exception 'أحد المنتجات لم يعد متاحاً'; end if;
+
+    v_stock := coalesce((prod.stock ->> v_size)::int, 0);
+    if v_qty > v_stock then
+      raise exception 'المخزون غير كافٍ: % مقاس % (المتاح %)', prod.title, v_size, v_stock;
+    end if;
+
+    v_price := coalesce((prod.size_prices ->> v_size)::numeric, prod.base_price);
+    update products set stock = jsonb_set(stock, array[v_size], to_jsonb(v_stock - v_qty)) where id = prod.id;
+
+    v_sub := v_sub + v_price * v_qty;
+    v_lines := v_lines || jsonb_build_object(
+      'product_id', prod.id, 'title', prod.title, 'size', v_size,
+      'qty', v_qty, 'price', v_price, 'image', prod.images[1]);
+  end loop;
+
+  select coalesce((select value::numeric from settings where key = 'shipping_fee'), 0) into v_ship;
+
+  insert into orders(user_id, customer_name, phone, address, city, notes, payment_method, items, subtotal, shipping, total)
+  values (auth.uid(), trim(p_name), trim(p_phone), trim(p_address), nullif(trim(p_city),''), nullif(trim(p_notes),''),
+          p_payment, v_lines, v_sub, v_ship, v_sub + v_ship)
+  returning id, order_no into v_id, v_no;
+
+  return jsonb_build_object('id', v_id, 'order_no', v_no, 'subtotal', v_sub, 'shipping', v_ship, 'total', v_sub + v_ship, 'items', v_lines);
+end $$;
+
+grant execute on function place_order(text,text,text,text,text,text,jsonb) to anon, authenticated;
+
+-- =====================================================
+-- التخزين (صور المنتجات)
+-- =====================================================
+-- =====================================================
+-- صلاحيات الـ Data API (الحماية الفعلية عن طريق RLS)
+-- =====================================================
+grant usage on schema public to anon, authenticated;
+grant select on all tables in schema public to anon;
+grant select, insert, update, delete on all tables in schema public to authenticated;
+grant usage, select on all sequences in schema public to anon, authenticated;
+revoke all on table orders from anon;
+revoke all on table admins from anon;
+grant insert on table reviews to anon;
+
+insert into storage.buckets (id, name, public) values ('products','products', true)
+on conflict (id) do nothing;
+
+drop policy if exists "products_img_read" on storage.objects;
+create policy "products_img_read" on storage.objects for select using (bucket_id = 'products');
+drop policy if exists "products_img_admin_ins" on storage.objects;
+create policy "products_img_admin_ins" on storage.objects for insert to authenticated
+  with check (bucket_id = 'products' and is_admin());
+drop policy if exists "products_img_admin_upd" on storage.objects;
+create policy "products_img_admin_upd" on storage.objects for update to authenticated
+  using (bucket_id = 'products' and is_admin());
+drop policy if exists "products_img_admin_del" on storage.objects;
+create policy "products_img_admin_del" on storage.objects for delete to authenticated
+  using (bucket_id = 'products' and is_admin());
+
+-- =====================================================
+-- بيانات أولية
+-- =====================================================
+insert into settings(key, value) values
+ ('store_name','MSN'),
+ ('whatsapp','201000000000'),
+ ('vodafone_number','01000000000'),
+ ('shipping_fee','60'),
+ ('instagram',''),
+ ('facebook',''),
+ ('tiktok','')
+on conflict (key) do nothing;
+
+insert into announcements(text, sort_order) values
+ ('🔥 حلمك بقى حقيقة.. البس ملابس نجومك المفضلين الآن', 1),
+ ('🚚 شحن لكل المحافظات — الدفع عند الاستلام أو فودافون كاش', 2)
+on conflict do nothing;
+
+insert into sections (name, slug, kind, bg, surface, accent, text_color, sort_order) values
+ ('MSN Originals','msn','msn','#0a0a0a','#171717','#d4af37','#ffffff',1),
+ ('ريال مدريد','real-madrid','club','#f6f3ea','#ffffff','#b8962e','#14141c',2),
+ ('برشلونة','barcelona','club','#071238','#101d55','#edbb00','#ffffff',3),
+ ('بايرن ميونخ','bayern','club','#1a0508','#2b0b11','#dc052d','#ffffff',4),
+ ('مانشستر يونايتد','man-united','club','#170606','#2a0d0d','#fbe122','#ffffff',5),
+ ('باريس سان جيرمان','psg','club','#04112b','#0a1d46','#e30613','#ffffff',6),
+ ('الأهلي','al-ahly','club','#1b0507','#2d0a0f','#e11d2e','#ffffff',7),
+ ('الزمالك','zamalek','club','#f8f8f8','#ffffff','#c8102e','#111111',8),
+ ('الأساطير والأيقونات','legends','legends','#0a0a0a','#151515','#ffd86b','#ffffff',9),
+ ('العصر الذهبي','golden-era','era','#15100a','#241b10','#c9a14a','#f5ead2',10)
+on conflict (slug) do nothing;
+
+-- منتجات تجريبية (بدون صور — ارفع الصور من لوحة الإدارة)
+insert into products (section_id, title, description, category, base_price, size_prices, stock, is_viral)
+select s.id, v.title, 'خامة قطن عالية الجودة وطباعة تدوم طويلاً.', v.cat, v.price,
+       jsonb_build_object('XL', v.price + 20, 'XXL', v.price + 40),
+       '{"S":5,"M":8,"L":8,"XL":4,"XXL":2}'::jsonb, v.viral
+from (values
+ ('msn','هودي MSN الملكي','hoodie',750,true),
+ ('msn','تيشيرت MSN جولد','tshirt',420,true),
+ ('real-madrid','تيشيرت الملكي الأبيض','tshirt',450,true),
+ ('real-madrid','طقم مدريد التاريخي','kit',900,false),
+ ('barcelona','هودي بلوجرانا','hoodie',780,false),
+ ('barcelona','تيشيرت كامب نو','tshirt',430,true),
+ ('bayern','هودي الأحمر البافاري','hoodie',760,false),
+ ('al-ahly','تيشيرت المارد الأحمر','tshirt',400,true),
+ ('zamalek','تيشيرت الفارس الأبيض','tshirt',400,false),
+ ('legends','بنطلون الأساطير','pants',520,false),
+ ('golden-era','تيشيرت العصر الذهبي','tshirt',460,true)
+) as v(slug, title, cat, price, viral)
+join sections s on s.slug = v.slug
+where not exists (select 1 from products);
+
+-- =====================================================
+-- مهم: أضف بريدك كأدمن (بعد إنشاء مستخدم بنفس البريد من Authentication > Users)
+-- insert into admins(email) values ('your-email@example.com');
+-- =====================================================
+
+-- تحديث كاش PostgREST عشان الجداول الجديدة تظهر فوراً
+notify pgrst, 'reload schema';
