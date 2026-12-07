@@ -128,7 +128,7 @@ nav .badge{top:-6px;left:50%;margin-left:6px}
 .shots{height:100dvh;overflow-y:auto;scroll-snap-type:y mandatory;scrollbar-width:none}
 .shots::-webkit-scrollbar{display:none}
 .shot{height:100dvh;scroll-snap-align:start;scroll-snap-stop:always;position:relative;display:grid;place-items:center;overflow:hidden;background:#000}
-.shot img{width:100%;height:100%;object-fit:cover;user-select:none;-webkit-user-drag:none}
+.shot img{width:100%;height:100%;object-fit:contain;cursor:zoom-in;user-select:none;-webkit-user-drag:none}
 .shot:after{content:"";position:absolute;inset:0;background:linear-gradient(to top,rgba(0,0,0,.75),transparent 45%,rgba(0,0,0,.35));pointer-events:none}
 .vtop{position:fixed;top:0;right:0;left:0;z-index:110;display:flex;justify-content:space-between;align-items:center;padding:calc(env(safe-area-inset-top) + 12px) 14px 0}
 .vbtn{width:42px;height:42px;border-radius:50%;background:rgba(0,0,0,.5);backdrop-filter:blur(8px);display:grid;place-items:center;color:#fff}
@@ -161,6 +161,11 @@ nav .badge{top:-6px;left:50%;margin-left:6px}
 .heart-burst{position:fixed;left:50%;top:45%;z-index:120;font-size:110px;transform:translate(-50%,-50%) scale(0);pointer-events:none;animation:burst .8s}
 @keyframes burst{30%{transform:translate(-50%,-50%) scale(1.2);opacity:1}to{transform:translate(-50%,-80%) scale(1);opacity:0}}
 .stars{color:#ffb800;letter-spacing:2px}
+
+/* Facebook-style full-screen photo lightbox */
+.fb-box{position:fixed;inset:0;z-index:250;background:rgba(0,0,0,.97);display:flex;align-items:center;justify-content:center;padding:12px;animation:fadein .18s}
+.fb-box img{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;user-select:none;-webkit-user-drag:none}
+.fb-close{position:fixed;top:calc(env(safe-area-inset-top) + 14px);right:14px;z-index:260;width:44px;height:44px;border-radius:50%;background:rgba(255,255,255,.14);color:#fff;font-size:26px;line-height:1;display:grid;place-items:center;backdrop-filter:blur(8px)}
 
 /* sheet */
 .sheet-bg{position:fixed;inset:0;z-index:150;background:rgba(0,0,0,.6);display:flex;align-items:flex-end;animation:fadein .2s}
@@ -262,6 +267,20 @@ const fromPrice = p=>{const a=prices(p);return a.length?Math.min(...a):Number(p.
 const inStock = p=>SIZES.some(z=>(p.stock?.[z]||0)>0);
 const priceOf = (p,z)=>Number(p.size_prices?.[z]??p.base_price);
 
+/* ============ عارض الصورة بملء الشاشة (زي فيسبوك) ============ */
+function openFbPhoto(src){
+  const u=safeUrl(src);
+  if(!u||$('.fb-box'))return;
+  const box=document.createElement('div');
+  box.className='fb-box';
+  box.innerHTML=`<button class="fb-close" type="button" aria-label="إغلاق">&times;</button><img src="${esc(u)}" alt="">`;
+  const close=()=>box.remove();
+  box.onclick=e=>{if(e.target===box)close()};
+  $('.fb-close',box).onclick=close;
+  document.body.append(box);
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('.fb-box'))$('.fb-box').remove()});
+
 /* ============ الحالة ============ */
 const S = {sections:[],settings:{},ann:[],cart:ls.get('msn_cart',[]),favs:ls.get('msn_favs',[]),user:null,view:'home',section:null,cache:{}};
 
@@ -336,6 +355,7 @@ function go(view,param,push=true){
   window.scrollTo(0,0);render();
 }
 window.addEventListener('popstate',e=>{
+  if($('.fb-box')){$('.fb-box').remove();return}
   if($('.viewer')){closeViewer(false);return}
   const st=e.state||{view:'home'};go(st.view,st.param,false);
 });
@@ -445,23 +465,10 @@ async function vSection(){
   bindSgal(s);
   load();
 }
-/* معرض صور القسم (سحب بملء الشاشة) */
+/* معرض صور القسم (فتح كامل زي فيسبوك) */
 const secImgs=s=>(s.images||[]).map(safeUrl).filter(Boolean);
 function sgal(s){const im=secImgs(s);return im.length?'<div class="sgal">'+im.map((u,i)=>'<img src="'+esc(u)+'" data-gi="'+i+'" loading="lazy" alt="">').join('')+'</div>':''}
-function bindSgal(s){const im=secImgs(s);document.querySelectorAll('.sgal img').forEach(el=>el.onclick=()=>openGallery(im,s.name,+el.dataset.gi))}
-function openGallery(list,title,start=0){
-  if(!list.length||$('.viewer'))return;
-  history.pushState({viewer:'g'},'');
-  const el=document.createElement('div');el.className='viewer';
-  el.innerHTML=`<div class="vtop"><button class="vbtn" id="x"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button><div class="vcount">${start+1} / ${list.length}</div><span style="width:42px"></span></div>`+
-    (list.length>1?`<div class="vdots">${list.map((_,i)=>`<i class="${i===start?'on':''}"></i>`).join('')}</div>`:'')+
-    `<div class="shots">${list.map(u=>`<div class="shot"><img src="${esc(u)}" draggable="false" alt="${esc(title)}"></div>`).join('')}</div>`;
-  document.body.append(el);document.body.style.overflow='hidden';
-  const shots=$('.shots',el);shots.scrollTop=start*shots.clientHeight;
-  shots.onscroll=()=>{const i=Math.round(shots.scrollTop/shots.clientHeight);$('.vcount',el).textContent=`${i+1} / ${list.length}`;el.querySelectorAll('.vdots i').forEach((d,k)=>d.classList.toggle('on',k===i))};
-  $('#x',el).onclick=()=>history.back();
-  el._close=()=>{el.remove();document.body.style.overflow=''};
-}
+function bindSgal(s){const im=secImgs(s);document.querySelectorAll('.sgal img').forEach(el=>el.onclick=()=>openFbPhoto(im[+el.dataset.gi]||el.src))}
 function socialBox(){
   const L=[['instagram','Instagram'],['facebook','Facebook'],['tiktok','TikTok']].map(([k,n])=>[safeUrl(S.settings[k]),n]).filter(x=>x[0]);
   return `<div class="box"><b>تابعنا</b><div class="social">${L.map(([u,n])=>`<a href="${esc(u)}" target="_blank" rel="noopener">${n}</a>`).join('')}<a href="privacy.html" target="_blank">سياسة الخصوصية</a></div></div>`;
@@ -492,8 +499,7 @@ function updateBadges(){
   $('#favBadge').textContent=S.favs.length;$('#favBadge').classList.toggle('hide',!S.favs.length);
 }
 
-/* ============ معرض المنتج (تصفح بالسحب مثل تيك توك) ============ */
-let lastTheme=null;
+/* ============ معرض المنتج (تصفح بالسحب مثل تيك توك + فتح كامل زي فيسبوك) ============ */
 async function openViewer(p){
   if(!p||$('.viewer'))return;
   history.pushState({viewer:p.id},'');
@@ -522,15 +528,10 @@ async function openViewer(p){
   document.body.append(el);document.body.style.overflow='hidden';draw();
   const shots=$('.shots',el),panel=$('.vpanel',el);
   shots.onscroll=()=>{const i=Math.round(shots.scrollTop/shots.clientHeight);$('.vcount',el).textContent=`${i+1} / ${list.length}`;el.querySelectorAll('.vdots i').forEach((d,k)=>d.classList.toggle('on',k===i))};
-  let tap=0;
-  shots.onclick=()=>{
-    const now=Date.now();
-    if(now-tap<300){if(!S.favs.includes(p.id))toggleFav(p.id);sync();burst()}
-    else setTimeout(()=>{if(Date.now()-tap>=290)panel.classList.toggle('off')},300);
-    tap=now;
-  };
+  shots.querySelectorAll('.shot img').forEach(img=>{
+    img.onclick=e=>{e.stopPropagation();openFbPhoto(img.currentSrc||img.src)};
+  });
   const sync=()=>$('#hf',el).classList.toggle('on',S.favs.includes(p.id));
-  const burst=()=>{const h=document.createElement('div');h.className='heart-burst';h.textContent='❤️';el.append(h);setTimeout(()=>h.remove(),800)};
   $('#x',el).onclick=()=>history.back();
   $('#hf',el).onclick=()=>{toggleFav(p.id);sync()};
   panel.onclick=async e=>{
@@ -655,4 +656,4 @@ async function vAccount(){
 })();
 </script>
 </body>
-  </html>
+</html>
